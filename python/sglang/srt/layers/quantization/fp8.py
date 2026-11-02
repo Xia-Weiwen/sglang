@@ -152,6 +152,7 @@ _is_gfx1250_supported = is_gfx1250_supported()
 # gfx1250 grouped MoE runs the a8w4 (fp8 activation) FlyDSL kernel when
 # AITER_FORCE_A8W4 is set; that kernel consumes (16,16)-preshuffled weights.
 _use_aiter_a8w4 = get_bool_env_var("AITER_FORCE_A8W4", "false")
+_use_xpu_deepklox = get_bool_env_var("USE_DEEPKLOX", "false")
 
 
 def _require_fp4_dtype():
@@ -1545,6 +1546,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # they never call create_moe_runner, so moe_runner_config is unset.
         self._owns_moe_runner = False
         self._moe_runner_backend = None
+        self.use_xpu_cutlass_fp8 = False
+        if (
+            is_xpu()
+            and not self.is_fp4_expert
+            and not get_moe_runner_backend().is_triton()
+        ):
+            from sgl_kernel import is_xe3_arch
+
+            self.use_xpu_cutlass_fp8 = not _use_xpu_deepklox and is_xe3_arch()
+
         if get_moe_runner_backend().is_cutlass():
             assert cutlass_fp8_supported(), (
                 "cutlass_fp8 MoE requires CUDA 12.0+ with SM90 or CUDA 12.4+ with SM89"
@@ -1891,7 +1902,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if (
             not self.is_fp4_expert
             and self.block_quant
-            and get_moe_runner_backend().is_cutlass()
+            and (get_moe_runner_backend().is_cutlass() or self.use_xpu_cutlass_fp8)
         ):
             self._ensure_cutlass_buffers_initialized(layer)
 
@@ -2226,6 +2237,21 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 "Fp8MoEMethod on CPU requires that CPU has AMX support"
             )
             _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
+        elif _is_xpu:
+            if _use_xpu_deepklox and not get_moe_runner_backend().is_triton():
+                from sgl_kernel import (
+                    prepack_moe_weight_scales_xe3,
+                    prepack_moe_weights_xe3,
+                )
+
+                layer.w13_weight.data = prepack_moe_weights_xe3(layer.w13_weight)
+                layer.w2_weight.data = prepack_moe_weights_xe3(layer.w2_weight)
+                layer.w13_weight_scale_inv.data = prepack_moe_weight_scales_xe3(
+                    layer.w13_weight_scale_inv
+                )
+                layer.w2_weight_scale_inv.data = prepack_moe_weight_scales_xe3(
+                    layer.w2_weight_scale_inv
+                )
         else:
             # For fp8 moe run with deepgemm, the expert weights and scales need be requantized to ue8m0
             from sglang.srt.layers import deep_gemm_wrapper
@@ -3161,6 +3187,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 return self.runner.run(dispatch_output, quant_info)
 
         if _is_xpu and not get_moe_runner_backend().is_triton():
+            if self.use_xpu_cutlass_fp8:
+                return self._apply_xpu_cutlass_fp8(layer, dispatch_output)
             # sgl-kernel-xpu path
             from sgl_kernel import fused_experts
 
@@ -3371,6 +3399,69 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
 
         return self.runner.run(dispatch_output, quant_info)
+
+    def _apply_xpu_cutlass_fp8(
+        self, layer: Module, dispatch_output: DispatchOutput
+    ) -> CombineInput:
+        from sgl_kernel import cutlass_fused_experts_fp8
+
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        config = self.moe_runner_config
+        if self.block_quant and self.weight_block_size != [128, 128]:
+            raise NotImplementedError("Xe3 FP8 MoE requires 128x128 block scales.")
+        if (
+            config.activation != "silu"
+            or config.gemm1_alpha is not None
+            or config.gemm1_clamp_limit is not None
+            or config.swiglu_limit is not None
+        ):
+            raise NotImplementedError("Xe3 FP8 MoE supports only plain SiLU.")
+        if config.no_combine or config.apply_router_weight_on_input:
+            raise NotImplementedError(
+                "Xe3 FP8 MoE requires output combine and router weights on output."
+            )
+        if (
+            getattr(layer, "w13_weight_bias", None) is not None
+            or getattr(layer, "w2_weight_bias", None) is not None
+        ):
+            raise NotImplementedError("Xe3 FP8 MoE does not support expert biases.")
+
+        topk_weights, topk_ids, _ = dispatch_output.topk_output
+        if self.block_quant:
+            w13_scale = layer.w13_weight_scale_inv
+            w2_scale = layer.w2_weight_scale_inv
+        else:
+            w13_scale = layer.w13_weight_scale
+            w2_scale = layer.w2_weight_scale
+
+        output = cutlass_fused_experts_fp8(
+            dispatch_output.hidden_states,
+            layer.w13_weight,
+            layer.w2_weight,
+            w13_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            self.ab_strides1,
+            self.c_strides1,
+            self.ab_strides2,
+            self.c_strides2,
+            self.workspace,
+            self.a_ptr,
+            self.b_ptr,
+            self.out_ptr,
+            self.a_scales_ptr,
+            self.b_scales_ptr,
+            self.expert_offsets,
+            self.problem_sizes1,
+            self.problem_sizes2,
+            use_fp8_blockscale=self.block_quant,
+            use_mxfp8=self.use_mxfp8,
+        )
+        if config.routed_scaling_factor is not None:
+            output = output * config.routed_scaling_factor
+        return StandardCombineInput(hidden_states=output)
 
     def _ensure_cutlass_buffers_initialized(self, layer: Module) -> None:
         if getattr(self, "_cutlass_buffers_ready", False):

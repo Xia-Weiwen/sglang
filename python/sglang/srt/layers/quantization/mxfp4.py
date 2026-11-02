@@ -207,6 +207,7 @@ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
+_use_xpu_deepklox = get_bool_env_var("USE_DEEPKLOX")
 
 if _is_hip:
     # import aiter
@@ -1117,6 +1118,36 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # Biases stay bf16 (the launcher promotes them to fp32, which is how
             # the kernel accumulates them). Crucially there is no bf16 upcast of
             # the weights -- the whole point of MXFP4 on XPU.
+            if _use_xpu_deepklox:
+                from sgl_kernel import (
+                    prepack_moe_weight_scales_xe3,
+                    prepack_moe_weights_xe3,
+                )
+
+                layer.w13_weight.data = prepack_moe_weights_xe3(layer.w13_weight)
+                layer.w2_weight.data = prepack_moe_weights_xe3(layer.w2_weight)
+                layer.w13_weight_scale.data = prepack_moe_weight_scales_xe3(
+                    layer.w13_weight_scale
+                )
+                layer.w2_weight_scale.data = prepack_moe_weight_scales_xe3(
+                    layer.w2_weight_scale
+                )
+
+                if hasattr(layer, "w13_weight_bias"):
+                    layer.w13_weight_bias = Parameter(
+                        layer.w13_weight_bias.float(), requires_grad=False
+                    )
+                if hasattr(layer, "w2_weight_bias"):
+                    layer.w2_weight_bias = Parameter(
+                        layer.w2_weight_bias.float(), requires_grad=False
+                    )
+                # DeepKloX MXFP4 grouped GEMM does not support bias; omit zero biases.
+                # todo: remote this part when deepklox support bias.
+                if torch.count_nonzero(layer.w13_weight_bias).item() == 0:
+                    layer.w13_weight_bias = None
+                if torch.count_nonzero(layer.w2_weight_bias).item() == 0:
+                    layer.w2_weight_bias = None
+
             return
         else:
             from triton_kernels.numerics_details.mxfp import upcast_from_mxfp
@@ -1671,6 +1702,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return StandardCombineInput(hidden_states=output)
 
         if _is_xpu:
+            from sgl_kernel import is_xe3_arch
+
+            assert TopKOutputChecker.format_is_standard(topk_output)
+            if not _use_xpu_deepklox and is_xe3_arch():
+                return self._apply_xpu_cutlass_mxfp4(layer, dispatch_output)
+
             # sgl-kernel-xpu path: moe_grouped_mm_nt_xe20_w4a16 consumes the
             # packed MXFP4 weights directly, so no dequantization happens.
             from sgl_kernel import fused_experts as sgl_fused_experts
@@ -1745,6 +1782,42 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 b2=getattr(layer, "w2_weight_bias", None),
             )
         return self.runner.run(dispatch_output, quant_info)
+
+    def _apply_xpu_cutlass_mxfp4(self, layer, dispatch_output) -> CombineInput:
+        from sgl_kernel import cutlass_fused_experts_mxfp4
+
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        config = self.moe_runner_config
+        if (
+            config.activation != "silu"
+            or config.gemm1_alpha is not None
+            or config.gemm1_clamp_limit is not None
+            or config.swiglu_limit is not None
+        ):
+            raise NotImplementedError("Xe3 CUTLASS MXFP4 MoE supports only plain SiLU.")
+        if config.no_combine or config.apply_router_weight_on_input:
+            raise NotImplementedError(
+                "Xe3 CUTLASS MXFP4 MoE requires output combine and router weights on output."
+            )
+        if self.with_bias:
+            raise NotImplementedError(
+                "Xe3 CUTLASS MXFP4 MoE does not support expert biases."
+            )
+
+        topk_weights, topk_ids, _ = dispatch_output.topk_output
+        output = cutlass_fused_experts_mxfp4(
+            dispatch_output.hidden_states,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            topk_weights,
+            topk_ids,
+        )
+        if config.routed_scaling_factor is not None:
+            output = output * config.routed_scaling_factor
+        return StandardCombineInput(hidden_states=output)
 
     def _apply_aiter(self, layer, dispatch_output) -> CombineInput:
         """MXFP4 MoE via the AITER runner.
