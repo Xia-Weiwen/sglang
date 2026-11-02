@@ -50,7 +50,7 @@ from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
 )
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
-from sglang.srt.utils.common import is_pin_memory_available, rank0_log
+from sglang.srt.utils.common import is_pin_memory_available, is_xpu_xe3, rank0_log
 
 _is_hip = is_hip()
 
@@ -574,6 +574,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self._causal_conv1d_fn = causal_conv1d_fn
         self._causal_conv1d_update = causal_conv1d_update
         self._causal_conv1d_verify = causal_conv1d_update
+        self._xpu_conv_weight_prepack = None
         if is_xpu() and any(
             backend.is_intel_xpu()
             for backend in (backends.decode, backends.prefill, backends.verify)
@@ -582,6 +583,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 causal_conv1d_fn_xpu,
                 causal_conv1d_update_xpu,
             )
+
+            if is_xpu_xe3():
+                from sgl_kernel.mamba import prepack_causal_conv1d_weight
+
+                self._xpu_conv_weight_prepack = prepack_causal_conv1d_weight
 
             if backends.prefill.is_intel_xpu():
                 self._causal_conv1d_fn = causal_conv1d_fn_xpu
@@ -1047,6 +1053,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer.bias,
                 layer.activation,
                 conv_state_indices=cache_indices,
+                **self._xpu_conv_kwargs(layer),
             )
 
         # Skip split + reshape + separate gating kernel by consuming
@@ -1104,6 +1111,23 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         return (core_attn_out, z) if return_z else core_attn_out
 
+    @staticmethod
+    def _conv_state_dense(conv_states: torch.Tensor) -> bool:
+        # The Xe3 pool stores [.., window, dim] viewed as [.., dim, window].
+        return conv_states.is_contiguous() or (
+            is_xpu_xe3() and conv_states.transpose(-1, -2).is_contiguous()
+        )
+
+    def _xpu_conv_kwargs(self, layer: RadixLinearAttention) -> dict:
+        """Tap-major conv weight for the sgl_kernel XPU conv ops, packed once."""
+        if self._xpu_conv_weight_prepack is None:
+            return {}
+        if layer.conv_weights_tap_major is None:
+            layer.conv_weights_tap_major = self._xpu_conv_weight_prepack(
+                layer.conv_weights
+            )
+        return {"weight_tap_major": layer.conv_weights_tap_major}
+
     def _convolve_prefill(
         self,
         layer: RadixLinearAttention,
@@ -1125,6 +1149,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             **conv_kwargs,
+            **self._xpu_conv_kwargs(layer),
         ).transpose(0, 1)[: mixed_qkv.shape[0]]
 
     @staticmethod
@@ -1302,7 +1327,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             self.requires_contiguous_prefill_state
             and (not is_target_verify)
             and (not is_cpu())
-            and (not conv_states.is_contiguous() or not ssm_states.is_contiguous())
+            and (
+                not self._conv_state_dense(conv_states)
+                or not ssm_states.is_contiguous()
+            )
         )
         if needs_state_gather:
             conv_states_contig = conv_states[cache_indices].contiguous()

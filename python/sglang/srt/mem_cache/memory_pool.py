@@ -100,6 +100,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.async_probe import (
     maybe_detect_oob,
 )
+from sglang.srt.utils.common import is_xpu_xe3
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -733,14 +734,26 @@ class MambaPool:
                     max_slots=max_slots,
                 )
             else:
-                conv_state = [
-                    torch.zeros(
-                        size=(num_mamba_layers, size + 1) + conv_shape,
-                        dtype=conv_dtype,
-                        device=device,
-                    )
-                    for conv_shape in conv_state_shape
-                ]
+                if is_xpu_xe3():
+                    # Channel-contiguous [..., window, dim] storage viewed as
+                    # [..., dim, window]: the layout the Xe3 conv kernels read.
+                    conv_state = [
+                        torch.zeros(
+                            size=(num_mamba_layers, size + 1) + conv_shape[::-1],
+                            dtype=conv_dtype,
+                            device=device,
+                        ).transpose(-1, -2)
+                        for conv_shape in conv_state_shape
+                    ]
+                else:
+                    conv_state = [
+                        torch.zeros(
+                            size=(num_mamba_layers, size + 1) + conv_shape,
+                            dtype=conv_dtype,
+                            device=device,
+                        )
+                        for conv_shape in conv_state_shape
+                    ]
 
                 if _is_npu:
                     from sglang.srt.hardware_backend.npu.memory_pool_npu import (

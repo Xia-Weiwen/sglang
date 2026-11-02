@@ -385,6 +385,15 @@ def xpu_has_xmx_support():
 
 
 @lru_cache(maxsize=1)
+def is_xpu_xe3() -> bool:
+    """Xe3 or newer Intel GPU. The SYCL architecture value encodes the
+    major version in bits 30 and up (Xe2 = 20, Xe3 = 30, Xe3P = 35)."""
+    if not is_xpu():
+        return False
+    return torch.xpu.get_device_properties().architecture >> 30 >= 30
+
+
+@lru_cache(maxsize=1)
 def is_flashinfer_available():
     """
     Check whether flashinfer is available.

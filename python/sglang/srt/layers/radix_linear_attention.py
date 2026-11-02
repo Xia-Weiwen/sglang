@@ -72,6 +72,7 @@ class RadixLinearAttention(nn.Module):
         self.v_dim = num_v_heads * head_v_dim
 
         self.conv_weights = conv_weights
+        self.conv_weights_tap_major = None
         self.bias = bias
         self.activation = activation
 
