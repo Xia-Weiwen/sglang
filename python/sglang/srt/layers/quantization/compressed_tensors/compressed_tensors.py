@@ -61,6 +61,8 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     NPUCompressedTensorsW4A16Int4DynamicMoE,
     NPUCompressedTensorsW8A8Int8,
     NPUCompressedTensorsW8A8Int8DynamicMoE,
+    XPUCompressedTensorsMxfp4MoE,
+    XPUCompressedTensorsMxfp8MoE,
     XPUCompressedTensorsWNA16,
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import (
@@ -232,15 +234,17 @@ class CompressedTensorsConfig(QuantizationConfig):
             # Detect MXFP4 before the scheme-based path: MXFP4 uses a
             # dedicated FusedMoEMethodBase (Mxfp4MoEMethod) that already
             # handles all MoE backends, bypassing the scheme abstraction.
-            # On NPU the dedicated Mxfp4MoEMethod does not apply, so fall
-            # through to the scheme-based path and let get_moe_scheme select
-            # NPUCompressedTensorsW4A8mxfp4MoE. A model that keeps the
+            # On NPU and XPU the dedicated Mxfp4MoEMethod does not apply, so
+            # fall through to the scheme-based path and let get_moe_scheme
+            # select NPUCompressedTensorsW4A8mxfp4MoE or
+            # XPUCompressedTensorsMxfp4MoE. A model that keeps the
             # `weight_packed` expert names falls through too: Mxfp4MoEMethod
             # registers the fused `w13_weight`/`w2_weight` instead.
             if (
                 self._is_mxfp4_moe(layer_name=prefix)
                 and layer.serves_fused_mxfp4
                 and not _is_npu
+                and not _is_xpu
             ):
                 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
@@ -657,6 +661,16 @@ class CompressedTensorsConfig(QuantizationConfig):
             and weight_quant.symmetric
         )
 
+    def _is_mxfp8_linear(self, weight_quant: QuantizationArgs) -> bool:
+        """MXFP8: fp8 weights with E8M0 group scales, group_size 32."""
+        return (
+            weight_quant.strategy == QuantizationStrategy.GROUP.value
+            and weight_quant.type == QuantizationType.FLOAT
+            and weight_quant.num_bits == 8
+            and weight_quant.group_size == 32
+            and weight_quant.symmetric
+        )
+
     def _is_wNa16_group_channel(
         self, weight_quant: BaseModel, input_quant: BaseModel
     ) -> bool:
@@ -1002,6 +1016,9 @@ class CompressedTensorsConfig(QuantizationConfig):
                     logger.info_once("Using NPUCompressedTensorsW4A16Int4DynamicMoE")
                     return NPUCompressedTensorsW4A16Int4DynamicMoE(self)
         elif self._is_mxfp4_linear(weight_quant):
+            if _is_xpu:
+                logger.info_once("Using XPUCompressedTensorsMxfp4MoE")
+                return XPUCompressedTensorsMxfp4MoE()
             if input_quant is not None:
                 # MXFP4 has no FP4-activation MoE kernel in tree; the Marlin
                 # path is weight-only and the input global scales are dropped.
@@ -1013,6 +1030,9 @@ class CompressedTensorsConfig(QuantizationConfig):
             return CompressedTensorsW4A16Mxfp4MoE(
                 has_input_global_scale=input_quant is not None
             )
+        elif _is_xpu and self._is_mxfp8_linear(weight_quant):
+            logger.info_once("Using XPUCompressedTensorsMxfp8MoE")
+            return XPUCompressedTensorsMxfp8MoE()
         elif self._is_fp4a16_nvfp4(weight_quant, input_quant):
             logger.info_once("Using CompressedTensorsW4A16Nvfp4MoE")
             return CompressedTensorsW4A16Nvfp4MoE()
