@@ -45,6 +45,7 @@ from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
+    hc_fused_boundary_supported,
 )
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
@@ -1544,6 +1545,12 @@ class _HCNorms:
     next_norm: Optional[GroupedGemmaRMSNorm]
     ffn_input: Optional[torch.Tensor] = None
     output: Optional[torch.Tensor] = None
+    # The fused boundary's read of this layer's attention with the write gate
+    # it produced, and the next layer's module whose weights the FFN-exit
+    # boundary runs on; None keeps that boundary on the Triton path.
+    prepared_attn: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    next_hc: Optional[GatedResidual] = None
+    output_mixed: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
 
 def _has_ple(layer_id, config) -> bool:
@@ -1683,26 +1690,35 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
+        self._hc_state = GatedResidualState(
+            expand=self._widen_streams,
+            attn_mix=self._attn_mix,
+            ffn_mix=self._ffn_mix,
+            attn_combine=self._attn_combine,
+            ffn_combine=self._ffn_combine,
+            # The PLE embedding is computed for every row.
+            attn_reads_every_row=_has_ple(layer_id, config),
+        )
+        if hc_fused_boundary_supported():
+            self._hc_state.attn_boundary = self._attn_boundary
+            self._hc_state.ffn_boundary = self._ffn_boundary
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
-            GatedResidualState(
-                expand=self._widen_streams,
-                attn_mix=self._attn_mix,
-                ffn_mix=self._ffn_mix,
-                attn_combine=self._attn_combine,
-                ffn_combine=self._ffn_combine,
-                # The PLE embedding is computed for every row.
-                attn_reads_every_row=_has_ple(layer_id, config),
-            ).residual_ops(),
+            self._hc_state.residual_ops(),
             linear_attention=linear_attention,
         )
 
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
 
     @contextmanager
-    def hc_norms(self, normalized_input, next_norm):
-        norms = _HCNorms(normalized_input, next_norm)
+    def hc_norms(self, normalized_input, next_norm, prepared_attn=None, next_hc=None):
+        norms = _HCNorms(
+            normalized_input,
+            next_norm,
+            prepared_attn=prepared_attn,
+            next_hc=next_hc,
+        )
         # A prepared norm can only follow its residual without row movement.
         self._hc_norms = (
             norms
@@ -1732,16 +1748,56 @@ class Qwen4ExpLayerExtensionMixin:
         own contribution to the streams and joins them before the read."""
         if self.ple is not None:
             residual = self._add_ple_embedding(residual)
+        norms = self._hc_norms
+        if norms is not None and self.ple is None and norms.prepared_attn is not None:
+            # The previous boundary's fused op already mixed this read; its
+            # injection is this attention write's gate.
+            mixed_input, next_injection = norms.prepared_attn
+            self._hc_state.pending_injection = next_injection
+            return mixed_input, (residual, None, None)
         normalized_input = (
-            self._hc_norms.attn_input
-            if self._hc_norms is not None and self.ple is None
-            else None
+            norms.attn_input if norms is not None and self.ple is None else None
         )
         return self.attn_hyper_connection.mix(
             residual, normalized_input=normalized_input
         )
 
+    def _attn_boundary(self, block_output, residuals):
+        """The fused Xe3 boundary after the attention: the attention output's
+        gated write and the FFN input's read in one op. Returns (FFN input,
+        streams) or None to decline and keep the caller's Triton path."""
+        if (
+            self.ple is not None
+            or self._hc_norms is None
+            # The op keeps no normalized streams, so the FFN write must fuse
+            # too, on the next module's weights.
+            or self._hc_norms.next_hc is None
+            # The op cannot run the attention-TP reduction the write owes.
+            or get_parallel().attn_tp_size > 1
+            or get_is_capture_mode()
+            or is_in_breakable_cuda_graph()
+        ):
+            return None
+        fused = self.mlp_hyper_connection.combine_and_mix(
+            residuals[0], block_output, self._hc_state.pending_injection
+        )
+        if fused is None:
+            return None
+        out, combined, next_injection = fused
+        self._hc_state.pending_injection = next_injection
+        return out, combined
+
     def _attn_combine(self, hidden_states, residuals):
+        if residuals[1] is None:
+            # The read came from the previous boundary's fused op, which keeps
+            # no normalized streams; renormalize for the Triton write, whose
+            # gate is its own projection.
+            residuals = (
+                residuals[0],
+                self.attn_hyper_connection.hc_norm(residuals[0]),
+                None,
+            )
+            self._hc_state.pending_injection = None
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.ffn_input = (
@@ -1760,14 +1816,51 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
     def _ffn_combine(self, hidden_states, residuals):
-        if self._hc_norms is None:
+        norms = self._hc_norms
+        if norms is not None and norms.next_hc is not None:
+            fused = self._ffn_boundary(hidden_states, residuals)
+            if fused is not None:
+                combined, prepared = fused
+                norms.output_mixed = prepared
+                return combined
+        if norms is None:
             return self.mlp_hyper_connection.combine(hidden_states, residuals)
-        hidden_states, self._hc_norms.output = (
-            self.mlp_hyper_connection.combine_and_normalize(
-                hidden_states, residuals, self._hc_norms.next_norm
+        if residuals[1] is None:
+            # A fused attention boundary keeps no normalized streams;
+            # renormalize for the Triton write.
+            residuals = (
+                residuals[0],
+                self.mlp_hyper_connection.hc_norm(residuals[0]),
+                None,
             )
+        hidden_states, norms.output = self.mlp_hyper_connection.combine_and_normalize(
+            hidden_states, residuals, norms.next_norm
         )
         return hidden_states
+
+    def _ffn_boundary(self, block_output, residuals):
+        """The fused Xe3 boundary after the FFN: the FFN output's gated write
+        and the next attention input's read in one op, on the next module's
+        weights. Returns (streams, (next attention input, next write gate)) or
+        None to decline and keep the caller's Triton path."""
+        if get_is_capture_mode() or is_in_breakable_cuda_graph():
+            return None
+        residual, normed = residuals[0], residuals[1]
+        injection = self._hc_state.pending_injection
+        if injection is None and normed is not None:
+            # The attention boundary ran the Triton path, which keeps no
+            # lagged logits; this write's gate is the same projection of its
+            # normalized streams.
+            injection = F.linear(
+                normed, self.mlp_hyper_connection.block_inject_weight.weight
+            )
+        fused = self._hc_norms.next_hc.combine_and_mix(
+            residual, block_output, injection
+        )
+        if fused is None:
+            return None
+        out, combined, next_injection = fused
+        return combined, (out, next_injection)
 
     def _add_ple_embedding(self, residual: torch.Tensor) -> torch.Tensor:
         forward_batch, ple_batch = self._ple_forward_batch, self._ple_batch
@@ -2195,6 +2288,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             )
         aux_hidden_states = AuxHiddenStateList()
         normalized_input = None
+        # The fused boundary's read of the next layer's attention; None keeps
+        # that read on the next layer's own Triton path.
+        prepared_attn = None
+        fused_hc = hc_fused_boundary_supported()
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
             if i + 1 < self.end_layer:
@@ -2207,15 +2304,23 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                             batch=ple_batch, forward_batch=forward_batch
                         )
             next_norm = None
+            next_hc = None
             if i + 1 < self.end_layer:
                 next_layer = self.layers[i + 1]
                 if next_layer.ple is None:
                     next_norm = next_layer.attn_hyper_connection.hc_norm
+                    if fused_hc:
+                        next_hc = next_layer.attn_hyper_connection
             elif self.pp_group.is_last_rank:
                 next_norm = self.hyper_connection_mixer.hc_norm
             with (
                 get_global_expert_distribution_recorder().with_current_layer(i),
-                layer.hc_norms(normalized_input, next_norm) as norms,
+                layer.hc_norms(
+                    normalized_input,
+                    next_norm,
+                    prepared_attn=prepared_attn,
+                    next_hc=next_hc,
+                ) as norms,
             ):
                 hidden_states = layer(
                     positions=positions,
@@ -2230,6 +2335,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
 
             normalized_input = norms.output
+            prepared_attn = norms.output_mixed
 
         if breakable_ple:
             _breakable_commit_ple_batch(batch=ple_batch)

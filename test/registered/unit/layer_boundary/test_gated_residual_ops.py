@@ -6,6 +6,7 @@ import test_declared_decoder_boundary as fixture
 import torch
 
 from sglang.srt.layers.layer_boundary import layer_stack
+from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual.gated import GatedResidualState
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -323,6 +324,61 @@ class TestGatedResidualOps(CustomTestCase):
         ops = _state().residual_ops()
         with self.assertRaises(NotImplementedError):
             ops.attn_update.gather_residual_attn_tp(self.hidden)
+
+    def test_the_fused_boundary_fusion(self):
+        """With the layer's fused Xe3 boundary entry installed, the FFN read
+        declares a completing fusion that runs it for the attention's own
+        gated update and hands back the written streams."""
+        state = _state()
+        # No fused entry: no fusion is declared.
+        self.assertEqual(state.residual_ops().ffn_readout.completing_fusions, ())
+
+        ops = state.residual_ops()
+        residual = ops.attn_readout.init_residual(self.hidden)
+        ops.attn_readout.read(residual, None)
+        seen = []
+
+        def attn_boundary(block_output, residuals):
+            seen.append((block_output, residuals, state.pending_injection))
+            out = torch.full((block_output.shape[0], HIDDEN), 9.0)
+            state.pending_injection = torch.full((block_output.shape[0], 1), 3.0)
+            return out, residuals[0] + block_output.sum(dim=-1, keepdim=True)
+
+        state.attn_boundary = attn_boundary
+        fusion = state.residual_ops().ffn_readout.completing_fusions[0]
+        self.assertIs(fusion.completes, SumGroup.ATTN_TP)
+        self.assertTrue(fusion.reads)
+        self.assertTrue(fusion.accepts_update(ops.attn_update))
+        self.assertFalse(fusion.accepts_update(ops.ffn_update))
+
+        result = fusion.run(self.output, residual, None, None, update=ops.attn_update)
+        # The fusion returned (read, written streams) and stored the next
+        # boundary's write gate on the state.
+        self.assertEqual(len(seen), 1)
+        self.assertIsNone(seen[0][2])
+        read, written = result
+        torch.testing.assert_close(read, torch.full((2, HIDDEN), 9.0))
+        torch.testing.assert_close(
+            written, residual + self.output.sum(-1, keepdim=True)
+        )
+        torch.testing.assert_close(state.pending_injection, torch.full((2, 1), 3.0))
+
+    def test_the_fused_boundary_fusion_declines_foreign_updates(self):
+        state = _state()
+
+        def attn_boundary(block_output, residuals):
+            raise AssertionError("the fused boundary must not run")
+
+        state.attn_boundary = attn_boundary
+        ops = state.residual_ops()
+        fusion = state.residual_ops().ffn_readout.completing_fusions[0]
+        # An update from another stage, and a carried completion the fused op
+        # cannot take, both decline before the boundary runs.
+        self.assertFalse(fusion.accepts_update(ops.ffn_update))
+        self.assertIsNone(
+            fusion.run(self.output, self.hidden, None, None, update=ops.ffn_update)
+        )
+        self.assertIsNone(fusion.run(object(), self.hidden, None, None))
 
 
 if __name__ == "__main__":

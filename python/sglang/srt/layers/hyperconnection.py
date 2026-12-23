@@ -1,3 +1,5 @@
+import logging
+import os
 from functools import lru_cache
 from typing import Optional, Tuple
 
@@ -25,6 +27,27 @@ def _xpu_hc_ok(*tensors: torch.Tensor, rank2: Tuple[torch.Tensor, ...] = ()) -> 
         t.is_xpu and t.dtype == torch.bfloat16 and t.is_contiguous()
         for t in (*tensors, *rank2)
     ) and all(t.dim() == 2 for t in rank2)
+
+
+@lru_cache(None)
+def _hc_fused_boundary_op():
+    try:
+        import sgl_kernel  # noqa: F401  (registers the torch ops)
+    except ImportError:
+        pass
+    return getattr(torch.ops.sgl_kernel, "qwen4_hc_combine_down_up_mix", None)
+
+
+def hc_fused_boundary_supported() -> bool:
+    return _hc_fused_boundary_op() is not None and torch.xpu.is_available()
+
+
+# Measured crossover against the Triton path on Xe3 prefill; tuned via
+# SGLANG_HC_FUSED_MIN_ROWS.
+_HC_FUSED_MIN_ROWS = int(os.environ.get("SGLANG_HC_FUSED_MIN_ROWS", "512"))
+
+logger = logging.getLogger(__name__)
+_HC_FUSED_DISPATCH_LOGGED = False
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -249,6 +272,112 @@ class GatedResidual(HyperConnectionBase):
 
         self._mix_compute = torch.compile(_mix_compute)
         self._combine_compute = torch.compile(_combine_compute)
+
+        self._hc_folded_down = None
+        self._hc_folded_down_key = None
+        # Probed once; the op is Xe3-only, so other devices decline here too.
+        self._fused_boundary_ok = (
+            use_mix and use_combine and hc_fused_boundary_supported()
+        )
+
+    def _hc_folded_down_weight(self) -> Optional[torch.Tensor]:
+        """cat(down, inject) with (1 + norm gain) folded in, for the fused
+        boundary.
+
+        Keyed on the weights' data_ptr: an in-place weight update keeps the
+        pointer and would serve a stale fold, so weight updates must land as
+        replacements (or invalidate the cache) -- the Phase 1 compromise for
+        not hooking every writer.
+        """
+        down = self.input_mix_weight_down.weight
+        inject = self.block_inject_weight.weight
+        norm = self.hc_norm.weight
+        width = self.hc_count * self.hidden_size
+        if (
+            self.hidden_size % 64
+            or self.config.hc_lowrank % 32
+            or not self.config.hc_per_branch_norm
+            or down.shape != (self.config.hc_lowrank, width)
+            or inject.shape != (self.hc_count, width)
+            or norm.shape != (width,)
+            or not _xpu_hc_ok(down, inject, norm)
+        ):
+            return None
+        key = (down.data_ptr(), inject.data_ptr(), norm.data_ptr())
+        if self._hc_folded_down is None or self._hc_folded_down_key != key:
+            from sgl_kernel import hc_prepare_down
+
+            merged = torch.cat((down, inject), dim=0)
+            self._hc_folded_down = hc_prepare_down(merged, norm)
+            self._hc_folded_down_key = key
+        return self._hc_folded_down
+
+    def combine_and_mix(
+        self,
+        hidden_states: torch.Tensor,
+        block_output: torch.Tensor,
+        prev_injection: Optional[torch.Tensor],
+        with_injection_out: bool = True,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
+        """One fused HC boundary on Xe3: write ``block_output`` into the
+        streams ``hidden_states`` behind ``prev_injection``'s gate, then read
+        the next stage's input from the written streams with this module's
+        down, up and norm.
+
+        Returns (input, written streams, next write-gate logits) or None to
+        decline and keep the caller on its Triton path. The next gate logits
+        belong to the NEXT boundary's write, which runs one sublayer later;
+        ``prev_injection=None`` writes with a gate of 1.
+        """
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if not self._fused_boundary_ok or is_batch_invariant_mode_enabled():
+            return None
+        if (
+            hidden_states.dim() != 2
+            or hidden_states.shape[0] < _HC_FUSED_MIN_ROWS
+            or hidden_states.shape[1] != self.hc_count * self.hidden_size
+            or block_output.shape != (hidden_states.shape[0], self.hidden_size)
+            or not _xpu_hc_ok(hidden_states, block_output)
+            # The Xe3 block loads want aligned bases.
+            or hidden_states.data_ptr() % 16
+            or block_output.data_ptr() % 16
+        ):
+            return None
+        if prev_injection is not None and (
+            prev_injection.shape != (hidden_states.shape[0], self.hc_count)
+            or not _xpu_hc_ok(prev_injection)
+        ):
+            return None
+        folded = self._hc_folded_down_weight()
+        up = self.input_mix_weight_up.weight
+        if (
+            folded is None
+            or not _xpu_hc_ok(folded, up)
+            or folded.data_ptr() % 64
+            or up.data_ptr() % 64
+        ):
+            return None
+        from sgl_kernel import hc_combine_down_up_mix
+
+        combined, out, next_injection = hc_combine_down_up_mix(
+            hidden_states,
+            block_output,
+            prev_injection,
+            folded,
+            up,
+            self.hc_norm.weight,
+            self.hc_norm.variance_epsilon,
+        )
+        global _HC_FUSED_DISPATCH_LOGGED
+        if not _HC_FUSED_DISPATCH_LOGGED:
+            _HC_FUSED_DISPATCH_LOGGED = True
+            logger.info(
+                "Xe3 fused HC boundary dispatched: rows=%d width=%d",
+                hidden_states.shape[0],
+                hidden_states.shape[1],
+            )
+        return out, combined, next_injection if with_injection_out else None
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:

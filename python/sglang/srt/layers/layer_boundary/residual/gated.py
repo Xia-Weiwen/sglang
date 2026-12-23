@@ -14,11 +14,13 @@
 """Gated-injection hyper-connection residual streams."""
 
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 import torch
 
+from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
 from sglang.srt.layers.layer_boundary.facts import residual_facts
+from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
 from sglang.srt.runtime_context import get_parallel
 
@@ -55,9 +57,22 @@ class GatedResidualState:
     attn_combine: Callable
     ffn_combine: Callable
     attn_reads_every_row: bool = False
+    # The layer's fused Xe3 boundary entries (see GatedResidual.combine_and_mix);
+    # None keeps every boundary on the Triton path.
+    attn_boundary: Optional[Callable] = None
+    ffn_boundary: Optional[Callable] = None
+    ffn_input_fusions: Tuple[ReadoutFusion, ...] = ()
     # Produced by a stage's read and consumed by that same stage's write-back.
     normed: Optional[torch.Tensor] = None
     gate_partials: Optional[torch.Tensor] = None
+    # Raw write-gate logits for this state's next write, produced by the
+    # previous boundary's fused call.
+    pending_injection: Optional[torch.Tensor] = None
+
+    def __post_init__(self):
+        # The completing_fusions cache, built on first read (the fusion types
+        # are defined below).
+        self._ffn_readout_fusions = None
 
     def _read(self, mix, residual, out_norm):
         if out_norm is not None:
@@ -86,9 +101,32 @@ class GatedResidualState:
             hidden_states, (residual, self.normed, self.gate_partials)
         )
 
+    def boundary(
+        self,
+        hidden_states,
+        residual,
+        forward_batch,
+        out_norm=None,
+        update=None,
+    ):
+        """The fused Xe3 boundary (see GatedResidual.combine_and_mix): the
+        producer's gated write and the FFN input's read in one op. Returns
+        (input, residual) or None to decline and keep the caller's Triton
+        path; a decline must precede any collective or state change."""
+        if self.attn_boundary is None or not isinstance(hidden_states, torch.Tensor):
+            # A carried UnreducedOutput or DeferredFinalize must complete
+            # first; the fused op takes only complete rows.
+            return None
+        if update is not None and not isinstance(update, _AttnUpdate):
+            return None
+        return self.attn_boundary(
+            hidden_states, (residual, self.normed, self.gate_partials)
+        )
+
     def clear_coefficients(self):
         self.normed = None
         self.gate_partials = None
+        self.pending_injection = None
 
     def slice_residual_attn_tp(self, residual):
         parallel = get_parallel()
@@ -197,13 +235,30 @@ class _FfnReadout:
     bind = None
 
     is_plain_norm = False
-    completing_fusions = ()
     gathering_reads = ()
     reads_before_dp_gather = False
     reads_after_attn_tp_gather = False
 
     def __init__(self, state: GatedResidualState):
         self.state = state
+
+    @property
+    def completing_fusions(self) -> Tuple[ReadoutFusion, ...]:
+        state = self.state
+        if state.attn_boundary is None:
+            return ()
+        if state._ffn_readout_fusions is None:
+            state._ffn_readout_fusions = (
+                ReadoutFusion(
+                    SumGroup.ATTN_TP,
+                    state.boundary,
+                    reads=True,
+                    carried=True,
+                    accepts_update=lambda update: isinstance(update, _AttnUpdate),
+                ),
+                *state.ffn_input_fusions,
+            )
+        return state._ffn_readout_fusions
 
     def init_residual(self, hidden_states):
         return self.state.expand(hidden_states)
