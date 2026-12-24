@@ -1778,8 +1778,23 @@ class Qwen4ExpLayerExtensionMixin:
             or is_in_breakable_cuda_graph()
         ):
             return None
+        injection = self._hc_state.pending_injection
+        if injection is None:
+            if residuals[1] is None:
+                # No gate and no normalized streams to project it from: the op
+                # would write ungated (g_w = 1), which no boundary of this
+                # state does.
+                return None
+            # The read ran the standalone mix (model entry, PLE, or a declined
+            # upstream boundary), which produces no lagged logits; the gate is
+            # the same projection of its normalized streams the Triton
+            # write-back computes.
+            injection = F.linear(
+                residuals[1],
+                self.attn_hyper_connection.block_inject_weight.weight,
+            )
         fused = self.mlp_hyper_connection.combine_and_mix(
-            residuals[0], block_output, self._hc_state.pending_injection
+            residuals[0], block_output, injection
         )
         if fused is None:
             return None
@@ -1797,7 +1812,6 @@ class Qwen4ExpLayerExtensionMixin:
             if (
                 injection is not None
                 and norms is not None
-                and norms.next_norm is not None
                 and hidden_states.dtype == torch.bfloat16
                 and injection.dtype == torch.bfloat16
                 and injection.shape
@@ -1807,7 +1821,9 @@ class Qwen4ExpLayerExtensionMixin:
                     self.attn_hyper_connection.combine_and_normalize(
                         hidden_states,
                         residuals,
-                        norms.next_norm,
+                        # The next read is this layer's FFN read, not the next
+                        # stage's write the ffn write-back normalizes for.
+                        self.mlp_hyper_connection.hc_norm,
                         injection=injection,
                     )
                 )

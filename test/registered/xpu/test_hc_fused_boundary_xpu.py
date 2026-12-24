@@ -7,9 +7,10 @@ accumulate in fp32 and round once, so they can differ from the multi-rounding
 eager reference by one bf16 ulp; each comparison records the bitwise match
 fraction and the max relative error instead of requiring bitwise equality.
 
-The fused chain as shipped deviates from the separate flow by design at the
-model's first boundary: it has no previous boundary to take the write gate
-from and writes with a gate of 1, measured in test_model_entry_gate_deviation.
+The fused chain tracks the separate combine/mix flow at every boundary,
+including the model's first one: its read runs the standalone mix, which
+produces no previous boundary's logits, so the boundary projects the write
+gate from the read's normalized streams (test_model_entry_boundary_is_gated).
 """
 
 import unittest
@@ -244,23 +245,30 @@ class TestHcFusedChainXPU(CustomTestCase):
         y_attn = [self._rand(rows, HIDDEN) for _ in range(2)]
         y_ffn = [self._rand(rows, HIDDEN) for _ in range(2)]
         print("\nfused chain boundaries vs Triton reference:")
-        _run_fused_chain_checked(2, embed, y_attn, y_ffn, entry_injection=True)
+        _run_fused_chain_checked(2, embed, y_attn, y_ffn)
 
-    def test_model_entry_gate_deviation(self):
+    def test_model_entry_boundary_is_gated(self):
+        """The first fused boundary's write is gated: the model projects the
+        gate from its read's normalized streams, so an ungated write (the gate
+        of 1 the chain shipped before) fails this against the gated write."""
         rows = 1025
         embed = self._rand(rows, HIDDEN)
         y_attn = self._rand(rows, HIDDEN)
-        y_ffn = self._rand(rows, HIDDEN)
-        next_hc = _make_layer().attn_hyper_connection
-        # As shipped: the model entry passes no injection and the first fused
-        # write's gate is 1; the gated write the separate flow computes sits
-        # within the gate's range, recorded here, not asserted.
-        ungated, gated = _run_entry_gate(embed, y_attn, y_ffn, next_hc)
-        print(
-            "\nmodel-entry boundary with gate 1 vs the gated write: "
-            f"max_abs={(ungated.float() - gated.float()).abs().max().item():.3e} "
-            "(design deviation)"
-        )
+        layer = _make_layer()
+        with layer.hc_norms(None, None, next_hc=layer.attn_hyper_connection):
+            streams = layer._widen_streams(embed)
+            _, residual = layer._hc_state.read_attn_input(streams)
+            assert layer._hc_state.pending_injection is None
+            fused = layer._hc_state.boundary(y_attn, residual, None)
+            assert fused is not None, "the fused attention boundary declined"
+            ffn_input, written = fused
+            injection = _entry_injection(layer, layer._hc_state.normed)
+            gated = _triton_boundary(
+                residual, y_attn, injection, layer.mlp_hyper_connection
+            )
+            print("\nmodel-entry fused boundary vs the gated Triton reference:")
+            _check("boundary write", written, gated[1], "model entry")
+            _check("boundary read", ffn_input, gated[0], "model entry")
 
 
 def _make_layer():
@@ -349,7 +357,16 @@ def _next_norms(count):
     return layers, norms, next_hcs
 
 
-def _run_fused_chain_checked(count, embed, y_attn, y_ffn, entry_injection):
+def _entry_injection(layer, normed):
+    """The gate the model entry projects for its first fused boundary: the
+    same logits the Triton write-back computes from the read's normalized
+    streams (see Qwen4ExpLayerExtensionMixin._attn_boundary)."""
+    return torch.nn.functional.linear(
+        normed, layer.attn_hyper_connection.block_inject_weight.weight
+    )
+
+
+def _run_fused_chain_checked(count, embed, y_attn, y_ffn):
     """The fused chain through the model methods. At each boundary the Triton
     composition of the same (streams, write, gate) is checked, so per-boundary
     correctness is measured without the stack's rounding amplification; the
@@ -365,27 +382,41 @@ def _run_fused_chain_checked(count, embed, y_attn, y_ffn, entry_injection):
         with layer.hc_norms(
             None, norms[i], prepared_attn=prepared, next_hc=next_hcs[i]
         ) as norms_ctx:
-            mixed, residuals = layer._attn_mix(streams)
+            residual = layer._hc_state.read_attn_input(streams)[1]
             if i > 0:
                 # The prepared read: one op upstream already mixed these
                 # streams; nothing to re-derive, but the streams must be the
                 # ones this read was prepared from.
-                assert residuals[1] is None
+                assert layer._hc_state.normed is None
             injection = layer._hc_state.pending_injection
-            if i == 0 and not entry_injection:
-                assert injection is None
-            fused = layer._hc_state.boundary(y_attn[i], residuals[0], None)
+            if injection is None:
+                # The model entry (or a declined upstream boundary): the
+                # boundary projects the gate from the read's normalized
+                # streams, as the Triton write-back would.
+                assert layer._hc_state.normed is not None
+                injection = _entry_injection(layer, layer._hc_state.normed)
+            fused = layer._hc_state.boundary(y_attn[i], residual, None)
             if fused is not None:
                 ffn_input, streams = fused
                 reference = _triton_boundary(
-                    residuals[0], y_attn[i], injection, layer.mlp_hyper_connection
+                    residual, y_attn[i], injection, layer.mlp_hyper_connection
                 )
                 _check("boundary write", streams, reference[1], f"attn boundary {i}")
                 _check("boundary read", ffn_input, reference[0], f"attn boundary {i}")
             else:
                 assert last, "the fused attention boundary declined mid-chain"
-                streams = layer._hc_state.apply_attn_combine(y_attn[i], residuals[0])
-                ffn_input, residuals = layer._ffn_mix(streams)
+                streams = layer._hc_state.apply_attn_combine(y_attn[i], residual)
+                read = layer._ffn_mix(streams)[1]
+                ffn_input = read[0]
+                # The lagged write-back's next read is this layer's FFN read:
+                # normalized with the layer's FFN-read norm, not the next
+                # stage's write norm.
+                _check(
+                    "ffn read norm",
+                    read[1],
+                    layer.mlp_hyper_connection.hc_norm(streams),
+                    f"attn write-back {i}",
+                )
             trace = ffn_input, streams.clone()
             streams = layer._hc_state.apply_ffn_combine(y_ffn[i], streams)
             if not last:
@@ -404,26 +435,6 @@ def _run_fused_chain_checked(count, embed, y_attn, y_ffn, entry_injection):
                 )
                 prepared = norms_ctx.output_mixed
     return streams
-
-
-def _run_entry_gate(embed, y_attn, y_ffn, next_hc):
-    """The first boundary's written streams with the shipped gate of 1 and
-    with the gate the separate flow computes, from the same inputs."""
-    streams_by_gate = []
-    for entry_injection in (False, True):
-        layer = _make_layer()
-        with layer.hc_norms(None, None, next_hc=next_hc):
-            streams = layer._widen_streams(embed)
-            if entry_injection:
-                normed = layer.attn_hyper_connection.hc_norm(streams)
-                layer._hc_state.pending_injection = torch.nn.functional.linear(
-                    normed, layer.attn_hyper_connection.block_inject_weight.weight
-                )
-            _, residuals = layer._attn_mix(streams)
-            ffn_input, streams = layer._hc_state.boundary(y_attn, residuals[0], None)
-            assert ffn_input is not None, "the fused attention boundary declined"
-            streams_by_gate.append(streams.clone())
-    return streams_by_gate
 
 
 if __name__ == "__main__":
