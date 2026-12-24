@@ -1789,9 +1789,29 @@ class Qwen4ExpLayerExtensionMixin:
 
     def _attn_combine(self, hidden_states, residuals):
         if residuals[1] is None:
-            # The read came from the previous boundary's fused op, which keeps
-            # no normalized streams; renormalize for the Triton write, whose
-            # gate is its own projection.
+            # The previous boundary's fused op kept no normalized streams; its
+            # lagged gate is this write's injection, so no renormalization.
+            injection = self._hc_state.pending_injection
+            self._hc_state.pending_injection = None
+            norms = self._hc_norms
+            if (
+                injection is not None
+                and norms is not None
+                and norms.next_norm is not None
+                and hidden_states.dtype == torch.bfloat16
+                and injection.dtype == torch.bfloat16
+                and injection.shape
+                == (residuals[0].shape[0], self.attn_hyper_connection.hc_count)
+            ):
+                hidden_states, norms.ffn_input = (
+                    self.attn_hyper_connection.combine_and_normalize(
+                        hidden_states,
+                        residuals,
+                        norms.next_norm,
+                        injection=injection,
+                    )
+                )
+                return hidden_states
             residuals = (
                 residuals[0],
                 self.attn_hyper_connection.hc_norm(residuals[0]),

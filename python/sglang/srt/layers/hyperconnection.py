@@ -501,11 +501,15 @@ class GatedResidual(HyperConnectionBase):
         block_output: torch.Tensor,
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
         next_norm: Optional[GroupedGemmaRMSNorm],
+        injection: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Return the residual and its next HC normalization explicitly.
 
         The BF16 combine result is retained before calculating the next norm.
         Callers must only pass the norm when no PLE or other update intervenes.
+        ``injection`` supplies this write's gate logits directly (the previous
+        boundary's fused op already produced them); without it the gate is
+        projected from the normalized residual.
         """
         hyper_input, hyper_input_normed, partials = residuals
         if (
@@ -528,6 +532,28 @@ class GatedResidual(HyperConnectionBase):
                 partials,
                 next_norm.weight,
                 next_norm.variance_epsilon,
+            )
+        if (
+            injection is not None
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.numel()
+            in (self.hidden_size, self.hc_count * self.hidden_size)
+            and next_norm.weight.dtype == torch.bfloat16
+            and block_output.dtype == torch.bfloat16
+            and _xpu_hc_ok(
+                next_norm.weight, rank2=(block_output, hyper_input, injection)
+            )
+        ):
+            from sgl_kernel import hc_combine_norm
+
+            return hc_combine_norm(
+                hyper_input,
+                block_output,
+                injection,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+                self.hc_count,
             )
         if (
             next_norm is not None
